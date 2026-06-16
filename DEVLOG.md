@@ -38,3 +38,35 @@ Dated decision log. Every non-obvious choice gets an entry explaining what was d
 - **Public API:** `fetch_prices()` and `fetch_headlines()` are importable from other modules. The `if __name__ == "__main__"` guard prevents side effects on import.
 
 **Next:** `src/features.py` — load the raw CSVs, compute VADER sentiment scores per headline, aggregate by (ticker, date), compute technical indicators (moving averages, RSI), merge with price labels (did close[t+1] > close[t]?), output a labeled feature matrix.
+
+---
+
+## 2026-06-15 — Built src/features.py
+
+**What:** Feature engineering pipeline. Loads raw CSVs from `data/raw/`, computes VADER sentiment per headline, aggregates to one score per trading day, computes technical indicators from OHLCV, attaches binary labels, saves to `data/processed/features.csv`.
+
+**Features built:**
+
+*Sentiment (from headlines, per date):*
+- `sentiment_mean` — average VADER compound score across all headlines that day
+- `sentiment_pos_ratio` — fraction of headlines with compound ≥ 0.05 (VADER's positive threshold)
+- `sentiment_neg_ratio` — fraction of headlines with compound ≤ -0.05
+- `headline_count` — number of headlines (proxy for signal strength)
+
+*Technical (from OHLCV prices):*
+- `price_change` — daily return (close pct change)
+- `ma5`, `ma10`, `ma20` — rolling mean of close over 5/10/20 days
+- `price_above_ma5` — binary: close > MA5 (momentum signal)
+- `rsi14` — Wilder's RSI over 14 days (EWM method)
+- `volume_change` — daily % change in volume
+
+**Label:** `label = 1` if `close[t+1] > close[t]` else `0`. Last row of each ticker is always dropped (no next-day price available).
+
+**Key decisions:**
+
+- **Date join strategy:** Left join price dates ← sentiment. Trading days with no headlines get sentiment filled with 0 (neutral). Non-trading-day headlines (weekends) are lost — acceptable for v1.
+- **Warmup rows:** MA20 and RSI14 need 20 days of data before producing valid values. First ~19 rows per ticker are dropped via `dropna()`. With only 30 days of price history, this leaves ~10 labeled rows per ticker — which is why ingesting multiple tickers matters.
+- **Label bug fix:** `NaN > float` evaluates to `False` in pandas (not NaN), so the last row's label would silently become 0 instead of being dropped. Fixed by casting to float then using `.where(next_close.notna())` before converting to nullable Int64.
+- **`close` kept in features.csv:** Useful for debugging. `train.py` will drop it before fitting the model (you don't want to leak the current close into features when predicting future direction — the technical indicators already encode it indirectly).
+
+**Next:** `src/train.py` — load `data/processed/features.csv`, select feature columns, train Logistic Regression + Random Forest, evaluate with accuracy/precision/recall/F1, save best model to `models/`.
