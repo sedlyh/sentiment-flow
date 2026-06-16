@@ -1,0 +1,29 @@
+# Core
+numpy==1.26.4
+pandas==2.2.2
+
+# Stock price data
+yfinance==0.2.38
+
+# Sentiment scoring
+vaderSentiment==3.3.2
+textblob==0.18.0
+
+# ML
+scikit-learn==1.4.2
+
+# Visualization
+matplotlib==3.8.4
+seaborn==0.13.2
+
+# News scraping (optional, if not using NewsAPI)
+newspaper3k==0.2.8
+lxml_html_clean==0.1.1
+
+# Jupyter
+jupyter==1.0.0
+ipykernel==6.29.4
+
+# Utilities
+python-dotenv==1.0.1
+requests==2.31.0
