@@ -17,12 +17,9 @@ import sys
 from pathlib import Path
 
 import pandas as pd
-from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
 RAW_DIR = Path("data/raw")
 PROCESSED_DIR = Path("data/processed")
-
-_analyzer = SentimentIntensityAnalyzer()
 
 
 # ---------------------------------------------------------------------------
@@ -42,40 +39,37 @@ def _load_prices(ticker: str) -> pd.DataFrame:
 def _load_headlines(ticker: str) -> pd.DataFrame:
     path = RAW_DIR / f"{ticker}_headlines.csv"
     if not path.exists():
-        return pd.DataFrame(columns=["date", "headline", "source", "url", "ticker"])
+        return pd.DataFrame(columns=["date", "headline", "source", "url", "tone", "ticker"])
     return pd.read_csv(path)
 
 
 def _compute_sentiment_features(headlines_df: pd.DataFrame) -> pd.DataFrame:
     """
-    Score each headline with VADER and aggregate to one row per date.
+    Aggregate GDELT tone scores to one row per date.
 
-    VADER returns a compound score from -1 (most negative) to +1 (most positive).
-    Thresholds: compound >= 0.05 = positive, <= -0.05 = negative, else neutral.
-    These are the standard VADER thresholds from the original paper.
+    GDELT V2Tone is a continuous score where positive = positive news coverage
+    and negative = negative coverage. Unlike VADER (which scored raw text),
+    this score is pre-computed by GDELT for each article — we just aggregate it.
 
     Returns a DataFrame indexed by date with columns:
         sentiment_mean, sentiment_pos_ratio, sentiment_neg_ratio, headline_count
     """
-    if headlines_df.empty:
+    if headlines_df.empty or "tone" not in headlines_df.columns:
         return pd.DataFrame(
             columns=["sentiment_mean", "sentiment_pos_ratio", "sentiment_neg_ratio", "headline_count"]
         )
 
-    headlines_df = headlines_df.dropna(subset=["headline", "date"]).copy()
-
-    scores = headlines_df["headline"].apply(
-        lambda text: _analyzer.polarity_scores(text)["compound"]
-    )
-    headlines_df["compound"] = scores
+    headlines_df = headlines_df.dropna(subset=["tone", "date"]).copy()
+    headlines_df["tone"] = pd.to_numeric(headlines_df["tone"], errors="coerce")
+    headlines_df = headlines_df.dropna(subset=["tone"])
 
     def aggregate(group):
         n = len(group)
         return pd.Series({
-            "sentiment_mean": group["compound"].mean(),
-            "sentiment_pos_ratio": (group["compound"] >= 0.05).sum() / n,
-            "sentiment_neg_ratio": (group["compound"] <= -0.05).sum() / n,
-            "headline_count": n,
+            "sentiment_mean":     group["tone"].mean(),
+            "sentiment_pos_ratio": (group["tone"] > 0).sum() / n,
+            "sentiment_neg_ratio": (group["tone"] < 0).sum() / n,
+            "headline_count":     n,
         })
 
     sentiment = headlines_df.groupby("date").apply(aggregate)
