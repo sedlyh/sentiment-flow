@@ -1,12 +1,23 @@
 """
 ingest.py — fetch raw price data and news headlines for a ticker.
 
+Price data:  yfinance (no date limit)
+Headlines:   GDELT GKG (Global Knowledge Graph) via Google BigQuery
+             Table: gdelt-bq.gdeltv2.gkg
+             Covers global news from 2015 onwards — no 30-day cap.
+
 Usage:
-    python src/ingest.py --ticker AAPL --days 30
+    python src/ingest.py --ticker AAPL
+    python src/ingest.py --ticker AAPL --start 2023-01-01 --end 2026-01-01
 
 Outputs:
     data/raw/{TICKER}_prices.csv    — daily OHLCV from yfinance
-    data/raw/{TICKER}_headlines.csv — headlines from NewsAPI
+    data/raw/{TICKER}_headlines.csv — articles from GDELT with tone scores
+
+Requirements:
+    yfinance, google-cloud-bigquery, pandas, python-dotenv
+    Auth: set GOOGLE_APPLICATION_CREDENTIALS in .env to point at a
+    GCP service account JSON key file with BigQuery read permissions.
 """
 
 import argparse
@@ -16,17 +27,26 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
-import requests
 import yfinance as yf
 from dotenv import load_dotenv
 
 RAW_DIR = Path("data/raw")
 
-# Legal suffixes to strip from company names before sending to NewsAPI.
-# "Apple Inc." → "Apple" yields much better search coverage than the full legal name.
+# Legal suffixes to strip from company names before searching GDELT.
+# "Apple Inc." → "Apple" gives better entity match coverage.
 _LEGAL_SUFFIXES = [
     "Corporation", "Incorporated", "Inc.", "Inc", "Corp.", "Corp",
     "Ltd.", "Ltd", "Co.", "Co", "LLC", "L.L.C.", "PLC", "plc",
+]
+
+# Financial themes to filter on in GDELT's V2Themes field.
+# Each article must mention at least one of these to be included.
+_GDELT_THEMES = [
+    "ECON_STOCKMARKET",
+    "ECON_EARNINGSREPORT",
+    "BUS_MERGERS",
+    "ECON_BANKRUPTCY",
+    "ECON_INFLATION",
 ]
 
 
@@ -35,7 +55,7 @@ _LEGAL_SUFFIXES = [
 # ---------------------------------------------------------------------------
 
 def _get_company_name(ticker: str) -> str:
-    """Return a clean company name for use in NewsAPI queries."""
+    """Return a clean company name for use in GDELT entity searches."""
     try:
         info = yf.Ticker(ticker).info
         name = info.get("longName") or info.get("shortName") or ticker
@@ -48,60 +68,58 @@ def _get_company_name(ticker: str) -> str:
     return name.strip()
 
 
-def _query_newsapi(
-    query: str,
-    from_date: str,
-    to_date: str,
-    api_key: str,
-    page: int = 1,
-) -> list[dict]:
+def _build_gdelt_query(
+    company: str,
+    ticker: str,
+    start_date: str,
+    end_date: str,
+) -> str:
     """
-    Make one paginated request to the NewsAPI /everything endpoint.
+    Build the BigQuery SQL query for GDELT GKG.
 
-    Returns the list of article dicts, or [] on any error.
-    NewsAPI free tier: max 100 articles per page, max 30 days back.
+    GDELT stores DATE as a STRING in YYYYMMDDHHMMSS format (e.g. "20230615143000").
+    String comparison works correctly here because the format is zero-padded
+    and lexicographically sortable.
+
+    V2Organizations and V2Persons are semicolon-delimited entity lists.
+    We use LOWER + LIKE for a case-insensitive substring match.
+
+    V2Themes is a semicolon-delimited list of theme codes. We check for any
+    of our target financial themes with LIKE.
     """
-    url = "https://newsapi.org/v2/everything"
-    params = {
-        "q": query,
-        "from": from_date,
-        "to": to_date,
-        "language": "en",
-        "sortBy": "publishedAt",
-        "pageSize": 100,
-        "page": page,
-        "apiKey": api_key,
-    }
+    # Convert YYYY-MM-DD → YYYYMMDDHHMMSS bounds for the DATE column
+    gdelt_start = start_date.replace("-", "") + "000000"
+    gdelt_end   = end_date.replace("-", "") + "235959"
 
-    try:
-        resp = requests.get(url, params=params, timeout=10)
-    except requests.exceptions.RequestException as exc:
-        print(f"[ingest] Warning: NewsAPI request failed — {exc}", file=sys.stderr)
-        return []
+    # Strip single quotes to prevent SQL injection from company/ticker values
+    company_safe = company.replace("'", "")
+    ticker_safe  = ticker.replace("'", "")
 
-    if resp.status_code == 401:
-        print(
-            "[ingest] Error: NEWSAPI_KEY is invalid or expired. Check your .env file.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+    theme_clauses = "\n                OR ".join(
+        f"V2Themes LIKE '%{t}%'" for t in _GDELT_THEMES
+    )
 
-    if resp.status_code == 429:
-        print(
-            "[ingest] Warning: NewsAPI rate limit hit. Using articles collected so far.",
-            file=sys.stderr,
-        )
-        return []
-
-    if resp.status_code >= 500:
-        print(
-            f"[ingest] Warning: NewsAPI server error (HTTP {resp.status_code}). Skipping.",
-            file=sys.stderr,
-        )
-        return []
-
-    data = resp.json()
-    return data.get("articles", [])
+    return f"""
+        SELECT
+            DATE,
+            SourceCommonName,
+            DocumentIdentifier,
+            V2Tone,
+            V2Themes
+        FROM `gdelt-bq.gdeltv2.gkg`
+        WHERE
+            DATE >= '{gdelt_start}'
+            AND DATE <= '{gdelt_end}'
+            AND (
+                LOWER(V2Organizations) LIKE LOWER('%{company_safe}%')
+                OR LOWER(V2Persons)    LIKE LOWER('%{company_safe}%')
+                OR LOWER(V2Organizations) LIKE LOWER('%{ticker_safe}%')
+            )
+            AND (
+                {theme_clauses}
+            )
+        LIMIT 100000
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -114,7 +132,7 @@ def fetch_prices(ticker: str, days: int = 30) -> pd.DataFrame:
 
     Args:
         ticker: Stock symbol, e.g. "AAPL"
-        days:   Number of calendar days to look back (yfinance has no 30-day cap)
+        days:   Number of calendar days to look back (yfinance has no date cap)
 
     Returns:
         DataFrame with columns [Open, High, Low, Close, Volume], DatetimeIndex.
@@ -148,82 +166,99 @@ def fetch_prices(ticker: str, days: int = 30) -> pd.DataFrame:
 
 def fetch_headlines(
     ticker: str,
-    days: int = 30,
-    api_key: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
 ) -> pd.DataFrame:
     """
-    Fetch financial news headlines from NewsAPI and save to data/raw/.
+    Fetch financial news articles from GDELT GKG via Google BigQuery.
 
-    NewsAPI free tier only returns articles up to 30 days old — days is capped
-    at 30 automatically. To build a larger training set, call this for multiple
-    tickers and concatenate the resulting CSVs in features.py.
+    GDELT (Global Database of Events, Language, and Tone) monitors news
+    worldwide from 2015 onwards — no 30-day cap. Each row in the GKG table
+    represents one article. V2Tone is GDELT's own tone score (positive = good
+    news, negative = bad news), so no external sentiment scoring is needed here.
+
+    Note: GDELT GKG does not store article titles. The 'headline' column in
+    the output CSV contains the article URL (DocumentIdentifier). The tone
+    column carries the sentiment signal; features.py uses it directly.
 
     Args:
-        ticker:  Stock symbol, e.g. "AAPL"
-        days:    Lookback window in days (capped at 30 for free tier)
-        api_key: NewsAPI key — loaded from NEWSAPI_KEY env var if not passed
+        ticker:     Stock symbol, e.g. "AAPL"
+        start_date: Inclusive start date as "YYYY-MM-DD". Defaults to 3 years ago.
+        end_date:   Inclusive end date as "YYYY-MM-DD". Defaults to today.
 
     Returns:
-        DataFrame with columns [date, headline, source, url, ticker].
-        Returns an empty DataFrame (same columns) if no headlines are found.
+        DataFrame with columns [date, headline, source, url, tone, ticker].
+        Returns an empty DataFrame (same columns) if no articles are found.
     """
-    COLUMNS = ["date", "headline", "source", "url", "ticker"]
+    from google.cloud import bigquery  # imported here so the module loads without GCP installed
 
-    if days > 30:
-        print(
-            f"[ingest] Warning: NewsAPI free tier only goes back 30 days. "
-            f"Capping --days at 30 (you passed {days}).",
-            file=sys.stderr,
-        )
-        days = 30
+    COLUMNS = ["date", "headline", "source", "url", "tone", "ticker"]
 
     today = date.today()
-    from_date = (today - timedelta(days=days)).isoformat()
-    to_date = today.isoformat()
+    if end_date is None:
+        end_date = today.isoformat()
+    if start_date is None:
+        start_date = (today - timedelta(days=365 * 3)).isoformat()
 
     print(f"[ingest] Looking up company name for {ticker}...")
     company = _get_company_name(ticker)
 
-    print(f'[ingest] Searching NewsAPI for "{company}" from {from_date} to {to_date}')
+    print(f'[ingest] Querying GDELT for "{company}" / "{ticker}" from {start_date} to {end_date}...')
 
-    articles = []
-    for page in range(1, 4):  # max 3 pages = 300 articles
-        batch = _query_newsapi(company, from_date, to_date, api_key, page=page)
-        print(f"[ingest] Page {page}: fetched {len(batch)} articles")
-        articles.extend(batch)
-        if len(batch) < 100:
-            break  # last page — no point requesting further
-
-    if not articles:
+    try:
+        client = bigquery.Client()
+    except Exception as exc:
         print(
-            f"[ingest] Warning: No headlines found for '{company}' in the last {days} days.",
+            f"[ingest] Error: Could not initialize BigQuery client — {exc}\n"
+            "Ensure GOOGLE_APPLICATION_CREDENTIALS is set in your .env file "
+            "and points to a valid service account JSON key.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    query = _build_gdelt_query(company, ticker, start_date, end_date)
+
+    try:
+        query_job = client.query(query)
+        results = query_job.result()
+    except Exception as exc:
+        print(f"[ingest] Error: BigQuery query failed — {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    rows = []
+    for row in results:
+        # DATE is a STRING in YYYYMMDDHHMMSS format — take first 8 chars for the date
+        raw_date = str(row["DATE"])
+        try:
+            article_date = datetime.strptime(raw_date[:8], "%Y%m%d").date().isoformat()
+        except ValueError:
+            article_date = ""
+
+        # V2Tone is comma-delimited; the first value is the overall tone score
+        raw_tone = row["V2Tone"] or ""
+        try:
+            tone = float(raw_tone.split(",")[0])
+        except (ValueError, IndexError):
+            tone = 0.0
+
+        source = row["SourceCommonName"] or ""
+        url    = row["DocumentIdentifier"] or ""
+
+        rows.append({
+            "date":     article_date,
+            "headline": url,   # GDELT GKG has no article text; URL identifies the article
+            "source":   source,
+            "url":      url,
+            "tone":     tone,
+            "ticker":   ticker,
+        })
+
+    if not rows:
+        print(
+            f"[ingest] Warning: No articles found for '{company}' between {start_date} and {end_date}.",
             file=sys.stderr,
         )
         return pd.DataFrame(columns=COLUMNS)
-
-    rows = []
-    for article in articles:
-        headline = article.get("title")
-        if not headline or headline == "[Removed]":
-            continue
-
-        published_at = article.get("publishedAt", "")
-        try:
-            # NewsAPI returns ISO 8601 UTC timestamps: "2026-06-14T14:30:00Z"
-            article_date = datetime.strptime(published_at, "%Y-%m-%dT%H:%M:%SZ").date().isoformat()
-        except (ValueError, TypeError):
-            article_date = ""
-
-        source = (article.get("source") or {}).get("name", "")
-        url = article.get("url", "")
-
-        rows.append({
-            "date": article_date,
-            "headline": headline,
-            "source": source,
-            "url": url,
-            "ticker": ticker,
-        })
 
     df = pd.DataFrame(rows, columns=COLUMNS)
 
@@ -231,7 +266,7 @@ def fetch_headlines(
     out = RAW_DIR / f"{ticker}_headlines.csv"
     df.to_csv(out, index=False)
 
-    print(f"[ingest] Total: {len(df)} headlines. Saved to {out}")
+    print(f"[ingest] Total: {len(df)} articles from {df['date'].min()} to {df['date'].max()}. Saved to {out}")
     return df
 
 
@@ -242,32 +277,45 @@ def fetch_headlines(
 def main():
     load_dotenv()
 
+    today = date.today().isoformat()
+    three_years_ago = (date.today() - timedelta(days=365 * 3)).isoformat()
+
     parser = argparse.ArgumentParser(
         description="Fetch raw price data and news headlines for a stock ticker."
     )
     parser.add_argument("--ticker", required=True, type=str, help="Stock ticker symbol, e.g. AAPL")
     parser.add_argument(
-        "--days",
-        type=int,
-        default=30,
-        help="Lookback window in days (default: 30; NewsAPI free tier caps at 30 for headlines)",
+        "--start",
+        type=str,
+        default=three_years_ago,
+        help=f"Start date for headlines as YYYY-MM-DD (default: {three_years_ago})",
+    )
+    parser.add_argument(
+        "--end",
+        type=str,
+        default=today,
+        help=f"End date for headlines as YYYY-MM-DD (default: {today})",
     )
     args = parser.parse_args()
 
     ticker = args.ticker.upper()
 
-    api_key = os.environ.get("NEWSAPI_KEY")
-    if not api_key:
+    if not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
         print(
-            "[ingest] Error: NEWSAPI_KEY not found in environment. "
-            "Add it to your .env file. See .env.example for the format.",
+            "[ingest] Error: GOOGLE_APPLICATION_CREDENTIALS not found in environment. "
+            "Add it to your .env file pointing to your GCP service account JSON key. "
+            "See .env.example for the format.",
             file=sys.stderr,
         )
         sys.exit(1)
 
-    fetch_prices(ticker, days=args.days)
+    # Price history: use the full span from start date to today
+    start_dt = datetime.strptime(args.start, "%Y-%m-%d").date()
+    price_days = (date.today() - start_dt).days + 1
+
+    fetch_prices(ticker, days=price_days)
     print()
-    fetch_headlines(ticker, days=args.days, api_key=api_key)
+    fetch_headlines(ticker, start_date=args.start, end_date=args.end)
     print()
     print("[ingest] Done.")
 

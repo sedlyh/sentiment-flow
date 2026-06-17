@@ -70,3 +70,31 @@ Dated decision log. Every non-obvious choice gets an entry explaining what was d
 - **`close` kept in features.csv:** Useful for debugging. `train.py` will drop it before fitting the model (you don't want to leak the current close into features when predicting future direction — the technical indicators already encode it indirectly).
 
 **Next:** `src/train.py` — load `data/processed/features.csv`, select feature columns, train Logistic Regression + Random Forest, evaluate with accuracy/precision/recall/F1, save best model to `models/`.
+
+---
+
+## 2026-06-17 — Replaced NewsAPI with GDELT via Google BigQuery in ingest.py
+
+**Why:** NewsAPI free tier caps headlines at 30 days back. With ~10 labeled rows per ticker after warmup, there is not enough data to train a statistically meaningful classifier. GDELT (Global Database of Events, Language, and Tone) monitors global news from 2015 onwards with no date cap and no per-query cost beyond GCP BigQuery data scanning fees.
+
+**What changed in ingest.py:**
+- Removed `_query_newsapi()` and all `requests` usage
+- Added `_build_gdelt_query()` — generates a BigQuery SQL query against `gdelt-bq.gdeltv2.gkg`
+- Rewrote `fetch_headlines(ticker, start_date, end_date)` — now queries GDELT via `google.cloud.bigquery.Client()`
+- CLI: `--days` replaced by `--start` and `--end` (YYYY-MM-DD strings, defaults to 3 years back → today)
+- Auth: `GOOGLE_APPLICATION_CREDENTIALS` env var → GCP service account JSON (no API key needed)
+- `fetch_prices()` untouched
+
+**GDELT query design:**
+- Table: `gdelt-bq.gdeltv2.gkg`
+- Entity filter: `V2Organizations` or `V2Persons` LIKE company name or ticker (e.g. "Apple", "AAPL")
+- Theme filter: `V2Themes` must contain at least one of `ECON_STOCKMARKET`, `ECON_EARNINGSREPORT`, `BUS_MERGERS`, `ECON_BANKRUPTCY`, `ECON_INFLATION` — keeps results finance-relevant
+- Date filter: `DATE >= YYYYMMDD000000 AND DATE <= YYYYMMDD235959` (GDELT DATE is a STRING in YYYYMMDDHHMMSS format)
+- Limit: 100,000 rows per query
+
+**Schema change in headlines CSV:**
+- Added `tone` column — GDELT V2Tone first value (overall tone, float). Positive = positive news. This replaces the need for VADER scoring in features.py for GDELT-sourced data.
+- `headline` column now contains the article URL (`DocumentIdentifier`) — GDELT GKG does not store article text or titles. The tone score carries the sentiment signal; `headline` serves as the article identifier.
+- Removed `NEWSAPI_KEY` from `.env.example`; replaced with `GOOGLE_APPLICATION_CREDENTIALS`
+
+**Note for features.py:** The current `_compute_sentiment_features()` function runs VADER on the `headline` column, which now contains URLs. VADER on URLs produces noise. Before running `features.py` with GDELT data, `_compute_sentiment_features()` must be updated to use the `tone` column directly instead of VADER-scoring the headline text.
