@@ -87,9 +87,9 @@ def _build_gdelt_query(
     V2Themes is a semicolon-delimited list of theme codes. We check for any
     of our target financial themes with LIKE.
     """
-    # Convert YYYY-MM-DD → YYYYMMDDHHMMSS bounds for the DATE column
-    gdelt_start = start_date.replace("-", "") + "000000"
-    gdelt_end   = end_date.replace("-", "") + "235959"
+    # Convert YYYY-MM-DD → YYYYMMDDHHMMSS bounds for the DATE column (INT64 in BigQuery)
+    gdelt_start = int(start_date.replace("-", "") + "000000")
+    gdelt_end   = int(end_date.replace("-", "") + "235959")
 
     # Strip single quotes to prevent SQL injection from company/ticker values
     company_safe = company.replace("'", "")
@@ -108,8 +108,8 @@ def _build_gdelt_query(
             V2Themes
         FROM `gdelt-bq.gdeltv2.gkg`
         WHERE
-            DATE >= '{gdelt_start}'
-            AND DATE <= '{gdelt_end}'
+            DATE >= {gdelt_start}
+            AND DATE <= {gdelt_end}
             AND (
                 LOWER(V2Organizations) LIKE LOWER('%{company_safe}%')
                 OR LOWER(V2Persons)    LIKE LOWER('%{company_safe}%')
@@ -205,13 +205,13 @@ def fetch_headlines(
 
     print(f'[ingest] Querying GDELT for "{company}" / "{ticker}" from {start_date} to {end_date}...')
 
+    project_id = os.environ.get("GCP_PROJECT_ID")
     try:
-        client = bigquery.Client()
+        client = bigquery.Client(project=project_id)
     except Exception as exc:
         print(
             f"[ingest] Error: Could not initialize BigQuery client — {exc}\n"
-            "Ensure GOOGLE_APPLICATION_CREDENTIALS is set in your .env file "
-            "and points to a valid service account JSON key.",
+            "Run: gcloud auth application-default login",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -299,15 +299,6 @@ def main():
     args = parser.parse_args()
 
     ticker = args.ticker.upper()
-
-    if not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
-        print(
-            "[ingest] Error: GOOGLE_APPLICATION_CREDENTIALS not found in environment. "
-            "Add it to your .env file pointing to your GCP service account JSON key. "
-            "See .env.example for the format.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
 
     # Price history: use the full span from start date to today
     start_dt = datetime.strptime(args.start, "%Y-%m-%d").date()
