@@ -98,3 +98,36 @@ Dated decision log. Every non-obvious choice gets an entry explaining what was d
 - Removed `NEWSAPI_KEY` from `.env.example`; replaced with `GOOGLE_APPLICATION_CREDENTIALS`
 
 **Note for features.py:** The current `_compute_sentiment_features()` function runs VADER on the `headline` column, which now contains URLs. VADER on URLs produces noise. Before running `features.py` with GDELT data, `_compute_sentiment_features()` must be updated to use the `tone` column directly instead of VADER-scoring the headline text.
+
+---
+
+## 2026-06-17 — Updated features.py to use GDELT tone scores, removed VADER
+
+**What:** `_compute_sentiment_features()` now reads the pre-computed `tone` column from the GDELT headlines CSV instead of running VADER on the URL strings. Threshold for positive/negative changed from VADER's ±0.05 to GDELT's natural zero point (tone > 0 = positive, tone < 0 = negative). VADER import removed.
+
+**Result:** 1,244 labeled rows for AAPL (Jul 2021 → Jun 2026) vs 10 rows with NewsAPI. Avg 31.5 GDELT articles per trading day.
+
+---
+
+## 2026-06-17 — Built src/train.py
+
+**What:** Training pipeline. Loads `data/processed/features.csv`, splits by time (80% train / 20% test), scales features with StandardScaler, trains Logistic Regression and Random Forest, evaluates both, saves models + scaler to `models/`, saves confusion matrix and feature importance plots to `data/processed/`.
+
+**Feature columns used:**
+`price_change`, `ma5`, `ma10`, `ma20`, `price_above_ma5`, `rsi14`, `volume_change`, `sentiment_mean`, `sentiment_pos_ratio`, `sentiment_neg_ratio`, `headline_count`
+
+`close` is deliberately excluded — it would leak the raw price level into the model.
+
+**Why time-based split and not random:** Shuffling financial time series leaks future data into training (e.g. a row from 2026 ends up in the training set alongside a row from 2023 that it was used to predict). The model sees the future and evaluation results become falsely optimistic. Always split chronologically.
+
+**v1 Results — AAPL only, 995 train / 249 test rows:**
+
+| Model | Accuracy | Precision | Recall | F1 |
+|-------|----------|-----------|--------|----|
+| Baseline (always UP) | 0.538 | — | — | — |
+| Logistic Regression | 0.502 | 0.569 | 0.306 | 0.398 |
+| Random Forest | 0.470 | 0.518 | 0.216 | 0.305 |
+
+**Why below baseline:** This is expected and honest. Predicting next-day stock direction is hard — academic literature consistently finds marginal edges at best. With a single ticker, the model has limited signal diversity. Key issues: (1) GDELT tone aggregated per day loses intra-day timing, (2) MA features encode the absolute price level rather than relative momentum (ratio features would generalize better across tickers), (3) 1,244 rows is a small dataset for learning a noisy signal. Adding more tickers in `features.py` is the immediate next step.
+
+**Next:** `src/predict.py` — load saved model, ingest fresh data for a ticker, run the feature pipeline, output prediction + confidence. This completes the v1 definition of done.
