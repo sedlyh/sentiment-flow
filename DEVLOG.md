@@ -120,7 +120,7 @@ Dated decision log. Every non-obvious choice gets an entry explaining what was d
 
 **Why time-based split and not random:** Shuffling financial time series leaks future data into training (e.g. a row from 2026 ends up in the training set alongside a row from 2023 that it was used to predict). The model sees the future and evaluation results become falsely optimistic. Always split chronologically.
 
-**v1 Results — AAPL only, 995 train / 249 test rows:**
+**Training Run 1 — AAPL only, 995 train / 249 test rows, raw MA features:**
 
 | Model | Accuracy | Precision | Recall | F1 |
 |-------|----------|-----------|--------|----|
@@ -128,6 +128,143 @@ Dated decision log. Every non-obvious choice gets an entry explaining what was d
 | Logistic Regression | 0.502 | 0.569 | 0.306 | 0.398 |
 | Random Forest | 0.470 | 0.518 | 0.216 | 0.305 |
 
-**Why below baseline:** This is expected and honest. Predicting next-day stock direction is hard — academic literature consistently finds marginal edges at best. With a single ticker, the model has limited signal diversity. Key issues: (1) GDELT tone aggregated per day loses intra-day timing, (2) MA features encode the absolute price level rather than relative momentum (ratio features would generalize better across tickers), (3) 1,244 rows is a small dataset for learning a noisy signal. Adding more tickers in `features.py` is the immediate next step.
+**What these numbers mean:**
+
+**Baseline 53.8%** — A dummy model that ignores all features and always guesses "UP" gets 53.8%
+right. AAPL went up slightly more than half the time in the test window (bull market bias). This
+is the floor. Any real model must beat it to have learned anything.
+
+**Accuracy 50.2% (LR)** — Out of 249 test days, the model got 125 right. Worse than the baseline.
+The model learned noise, not signal.
+
+**Precision 56.9% (LR)** — When the model predicted UP, it was right 56.9% of the time. Slightly
+better than guessing — but it only committed to UP predictions rarely (see Recall).
+
+**Recall 30.6% (LR)** — Of the 134 actual UP days in the test set, the model caught only 41.
+It missed 93. The model was too conservative — it barely committed to any predictions at all.
+
+**F1 0.398 (LR)** — Harmonic mean of Precision and Recall. 1.0 is perfect. 0.398 means the model
+is both missing too many UP days and wrong when it does predict UP.
+
+**Why below baseline:** Expected for single-ticker training. The model memorized AAPL-specific
+patterns that don't reflect generalizable market signals. Fixes: (1) train on more tickers,
+(2) replace raw MA values with price/MA ratios so features are scale-invariant across tickers.
+
+---
+
+**Training Run 2 — 5 tickers (AAPL, MSFT, TSLA, NVDA, GOOGL), 4,976 train / 1,244 test rows, raw MA features:**
+
+| Model | Accuracy | Precision | Recall | F1 |
+|-------|----------|-----------|--------|----|
+| Baseline (always UP) | 0.524 | — | — | — |
+| Logistic Regression | 0.523 | 0.543 | 0.566 | 0.555 |
+| Random Forest | 0.496 | 0.521 | 0.469 | 0.494 |
+
+**What changed:**
+
+**Recall jumped from 30.6% → 56.6% (LR).** The most significant improvement. With AAPL only,
+the model barely committed to UP predictions. With 5 tickers, it learned that certain
+patterns predict UP across many different stocks — giving it real confidence. F1 improved
+39% (0.398 → 0.555).
+
+**LR is now near-equal to baseline (52.3% vs 52.4%).** A 0.08 percentage point gap on 1,244
+rows — statistically indistinguishable. The model matches the best naive strategy.
+
+**RF remains below baseline (49.6%).** Random Forest with 200 trees memorizes training noise
+in a weak-signal domain. LR's regularization keeps it from chasing patterns that don't generalize.
+
+**Remaining weakness:** Raw MA values (ma5, ma10, ma20) aren't comparable across tickers.
+AAPL at $190 and NVDA at $480 have incomparable raw MAs — the model can't know these represent
+similar relative positions. Fix: replace with price/MA ratios.
+
+---
+
+**Training Run 3 — 5 tickers, 4,976 train / 1,244 test rows, ratio MA features (price_to_ma5/10/20):**
+
+| Model | Accuracy | Precision | Recall | F1 |
+|-------|----------|-----------|--------|----|
+| Baseline (always UP) | 0.524 | — | — | — |
+| Logistic Regression | 0.515 | 0.529 | 0.692 | 0.599 |
+| Random Forest | 0.487 | 0.510 | 0.560 | 0.534 |
+
+**What changed:**
+
+**LR Recall jumped from 56.6% → 69.2%.** `price_to_ma20 = 1.02` means "price is 2% above
+the 20-day moving average" — the same interpretation regardless of whether the stock costs
+$15 or $500. The model now reads momentum consistently across all 5 tickers. F1 improved
+a further 8% (0.555 → 0.599).
+
+**The tradeoff — UP bias increased.** LR catches 69% of UP days but only 32% of DOWN days.
+The model learned that UP is the safer guess because 52.6% of training days are UP. This
+is the primary v2 target: add bearish features and explore class weighting.
+
+**These are the final v1 training results.** `src/predict.py` is the last piece needed to
+complete the v1 definition of done.
+
+---
+
+**Experiment — class_weight="balanced" on LR (tried and reverted):**
+
+| | Without weighting | With balanced |
+|--|--|--|
+| DOWN recall | 32% | 56% |
+| UP recall | 69% | 44% |
+| Overall F1 | **0.599** | 0.476 |
+| Macro F1 | 0.49 | 0.49 |
+
+**Conclusion:** Macro F1 was identical — class weighting just redistributed errors from DOWN
+to UP without creating new signal. This is the wrong tool here: the dataset is 53/47 UP/DOWN,
+which is not imbalanced enough to need weighting. `class_weight="balanced"` is the right
+fix when splits are extreme (e.g. 95/5). At 53/47 it penalizes what the model is good at
+(catching UP days) without giving it better tools for DOWN days. Reverted to no weighting.
+The correct v2 fix for DOWN bias is better bearish features, not weighting.
+
+---
+
+**Training Run 4 — 8 tickers (added JPM, XOM, JNJ), 7,961 train / 1,991 test rows:**
+
+| Model | Accuracy | Precision | Recall | F1 |
+|-------|----------|-----------|--------|----|
+| Baseline (always UP) | 0.534 | — | — | — |
+| Logistic Regression | 0.520 | 0.536 | 0.762 | 0.629 |
+| Random Forest | 0.479 | 0.511 | 0.552 | 0.531 |
+
+**What changed:** F1 improved to 0.629, but DOWN recall dropped to 24% (from 32%) while
+UP recall jumped to 76%. Investigation revealed the cause: JNJ (Johnson & Johnson) returned
+0 articles from GDELT — the `&` in the company name doesn't match GDELT entity strings.
+JNJ was included with zeroed sentiment features (all 0s), which artificially pushed the model
+toward UP predictions. The F1 gain was partially an artifact of this data issue.
+
+**Fix:** Removed JNJ, replaced with PFE (Pfizer) — 37,217 articles, strong GDELT coverage
+from COVID vaccine news and FDA approval cycles. Healthcare sentiment patterns are genuinely
+different from tech (driven by clinical trial results, regulatory news) — better sector diversity.
+
+---
+
+**Training Run 5 — 8 tickers (JPM, XOM, PFE replacing JNJ), 7,961 train / 1,991 test rows — current best:**
+
+| Model | Accuracy | Precision | Recall | F1 |
+|-------|----------|-----------|--------|----|
+| Baseline (always UP) | 0.529 | — | — | — |
+| Logistic Regression | 0.525 | 0.538 | 0.727 | 0.618 |
+| Random Forest | 0.492 | 0.519 | 0.539 | 0.528 |
+
+**What changed vs Run 4:** F1 dropped slightly (0.629 → 0.618) but this is the honest result —
+PFE contributes real sentiment signal. DOWN recall recovered from 24% to 30%, UP recall fell
+from 76% to 73%. The model is more balanced and less inflated by zeroed features.
+
+**Overall v1 progression:**
+
+| Run | Change | LR F1 |
+|-----|--------|-------|
+| 1 | AAPL only, raw MAs | 0.398 |
+| 2 | 5 tickers, raw MAs | 0.555 |
+| 3 | 5 tickers, ratio MAs | 0.599 |
+| 5 | 8 tickers, sector diversity | **0.618** |
+
+Each change compounded: more data → better feature representation → sector diversity. F1
+improved 55% from start to finish of v1 feature work. Further gains require better sentiment
+signal — GDELT tone is a noisy proxy because it aggregates across all article types, not just
+financial coverage. That is the core v2 problem FinBERT solves.
 
 **Next:** `src/predict.py` — load saved model, ingest fresh data for a ticker, run the feature pipeline, output prediction + confidence. This completes the v1 definition of done.

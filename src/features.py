@@ -109,13 +109,19 @@ def _compute_technical_features(prices_df: pd.DataFrame) -> pd.DataFrame:
     # Daily return: how much did the price move today vs yesterday?
     df["price_change"] = close.pct_change()
 
-    # Moving averages: smoothed price trends over different windows
-    df["ma5"] = close.rolling(5).mean()
-    df["ma10"] = close.rolling(10).mean()
-    df["ma20"] = close.rolling(20).mean()
+    # Moving average ratios: price / MA instead of raw MA value.
+    # A ratio of 1.02 means "2% above the moving average" — the same signal
+    # regardless of whether the stock is at $15 or $500. Raw MA values vary
+    # wildly across tickers and make the feature space incomparable.
+    ma5  = close.rolling(5).mean()
+    ma10 = close.rolling(10).mean()
+    ma20 = close.rolling(20).mean()
+    df["price_to_ma5"]  = close / ma5
+    df["price_to_ma10"] = close / ma10
+    df["price_to_ma20"] = close / ma20
 
     # Is today's close above the 5-day moving average? (momentum signal)
-    df["price_above_ma5"] = (close > df["ma5"]).astype(int)
+    df["price_above_ma5"] = (close > ma5).astype(int)
 
     # RSI: momentum oscillator — how strong is the current price trend?
     df["rsi14"] = _compute_rsi(close, window=14)

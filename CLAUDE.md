@@ -58,8 +58,8 @@ or homework assignment. Every decision should reflect production-quality thinkin
 **Goal:** End-to-end pipeline, no deep learning yet. Prove the concept works.
 
 **What to build:**
-- Data ingestion: scrape/fetch financial news headlines (NewsAPI or
-  yfinance + newspaper3k)
+- Data ingestion: GDELT GKG via BigQuery for headlines + tone scores,
+  yfinance for price data. CLI: `python src/ingest.py --ticker AAPL --start 2022-01-01`
 - Feature engineering: sentiment scores via VADER or TextBlob, technical
   indicators (moving averages, RSI, volume delta)
 - Labels: binary — did the stock close higher the next day? (1/0)
@@ -98,6 +98,21 @@ or homework assignment. Every decision should reflect production-quality thinkin
 - Transformers, tokenization, attention (conceptually), transfer learning,
   fine-tuning, PyTorch DataLoader, training loops, experiment tracking,
   model versioning
+
+**Known v1 weaknesses to address in v2:**
+- **DOWN signal is weak.** v1 LR ends up biased toward predicting UP (69% recall
+  on UP days, only 32% on DOWN days). The model learned that UP is the safer guess
+  because the dataset is slightly UP-skewed (52.6% of days). v2 should explore
+  class weighting (`class_weight="balanced"` or equivalent in PyTorch) and add
+  features that specifically capture bearish signals (e.g. negative sentiment
+  streak length, RSI divergence, volume spike on down days).
+- **GDELT tone is a noisy sentiment proxy.** GDELT V2Tone is computed by their
+  pipeline on the full article — it is not specifically financial sentiment. FinBERT
+  fine-tuned on our labeled headlines will produce a far stronger sentiment signal.
+- **Technical features use ratio-based MAs (price/MA) not raw MAs.** This was
+  fixed in v1 and must be preserved in v2. Do NOT revert to raw MA values.
+  Ratio features are scale-invariant and generalize across tickers regardless of
+  price level. This decision is recorded here so it is not undone in future sessions.
 
 ---
 
@@ -198,8 +213,11 @@ sentimentflow/
 | Pandas | v1 | Data manipulation |
 | Matplotlib / Seaborn | v1 | Visualization |
 | scikit-learn | v1 | Classical ML models |
-| VADER / TextBlob | v1 | Rule-based sentiment scoring |
-| yfinance | v1 | Stock price data |
+| VADER / TextBlob | v1 | Rule-based sentiment scoring on GDELT tone scores |
+| yfinance | v1 | Stock price data + ground truth labels |
+| GDELT GKG (BigQuery) | v1 | Financial news headlines + pre-extracted tone |
+| google-cloud-bigquery | v1 | Python client for BigQuery queries |
+| python-dotenv | v1 | Environment variable management (.env) |
 | HuggingFace Transformers | v2 | FinBERT tokenizer + model |
 | PyTorch | v2 | Fine-tuning training loop |
 | MLflow | v2 | Experiment tracking, model registry |
@@ -213,10 +231,30 @@ sentimentflow/
 
 ## Data Sources
 
-- **Headlines:** NewsAPI (free tier) or `newspaper3k` scraping financial sites
-- **Price data:** `yfinance` — free, reliable, 3+ years of historical OHLCV
-- **Reddit sentiment (optional v1+):** PRAW (Reddit API) — WSB, stocks subreddits
+- **Headlines + sentiment:** GDELT GKG (Global Knowledge Graph) via Google BigQuery
+  — table: `gdelt-bq.gdeltv2.gkg`, updated every 15 minutes, free up to 1TB/month,
+  history back to 2013. Provides pre-extracted tone scores and financial theme tags
+  per article (ECON_STOCKMARKET, ECON_EARNINGSREPORT, BUS_MERGERS, etc.).
+- **Price data:** `yfinance` — free, reliable, 3+ years of historical OHLCV.
+  Also the source of ground truth labels.
 - **Ground truth labels:** derived from yfinance — did close[t+1] > close[t]?
+- **Reddit sentiment (optional v2+):** PRAW (Reddit API) — WSB, stocks subreddits.
+
+### GDELT Query Strategy
+- Filter `V2Themes` for financial signals: `ECON_STOCKMARKET`, `ECON_EARNINGSREPORT`,
+  `BUS_MERGERS`, `ECON_BANKRUPTCY`, `ECON_INFLATION`
+- Filter `V2Organizations` or `V2Persons` for company/ticker mention
+- Parse `V2Tone` first value (comma-separated) as float sentiment score
+- Parse `DATE` from GDELT format `YYYYMMDDHHMMSS` → `YYYY-MM-DD`
+- Aggregate daily: mean tone score + article count per ticker per day
+- Auth: `GOOGLE_APPLICATION_CREDENTIALS` env var → service account JSON key
+
+### Why GDELT over NewsAPI
+NewsAPI free tier caps at 30 days of history — not viable for a 3-year training
+dataset. GDELT provides the same data (headlines, tone, source) going back to 2013,
+is completely free, has no rate limits on BigQuery queries, and is used in published
+academic research on news-based stock prediction. This is a more credible data
+source to cite in interviews and on the resume.
 
 ---
 
@@ -226,6 +264,14 @@ sentimentflow/
 Touches the full ML stack (data engineering, classical ML, deep learning, NLP,
 deployment) in one project. Domain is well-documented with real papers to cite.
 Specific enough to own, broad enough to keep building for months.
+
+**Why GDELT via BigQuery and not NewsAPI?**
+NewsAPI free tier caps at 30 days of history — completely unviable for a 3-year
+training dataset. GDELT is free, has no rate limits, goes back to 2013, provides
+pre-extracted tone scores and financial theme tags, and is used in published
+academic research. Querying it via BigQuery is a real data engineering skill.
+NewsAPI was the initial implementation and was replaced in the first iteration
+of ingest.py — this decision is documented here so future sessions don't revert it.
 
 **Why FinBERT and not general BERT?**
 FinBERT was pre-trained on financial text (Reuters, Bloomberg, financial filings).
@@ -244,6 +290,19 @@ for ML APIs in 2025+.
 **Why Streamlit for dashboard?**
 Fastest path to a visual demo. Recruiters and interviewers can see it work
 without reading code. Can be replaced with React in v4 if desired.
+
+---
+
+## Change Log
+
+| Date | Change | Reason |
+|---|---|---|
+| 2026-06-17 | Replaced NewsAPI with GDELT via BigQuery in ingest.py | NewsAPI free tier only goes 30 days back — not viable for 3-year training set |
+| 2026-06-17 | ingest.py --days flag replaced with --start / --end date flags | GDELT has no day cap, date ranges are more precise and explicit |
+| 2026-06-17 | Replaced raw MA features (ma5/ma10/ma20) with ratio features (price_to_ma5/10/20) | Raw MA values are not comparable across tickers (AAPL at $150 vs NVDA at $500). Ratios are scale-invariant and generalize. |
+| 2026-06-17 | Expanded training set from 1 ticker (AAPL) to 5 (AAPL, MSFT, TSLA, NVDA, GOOGL) | Single-ticker model memorized AAPL-specific patterns. 5 tickers = 6,220 rows and generalizable cross-ticker signal. |
+
+---
 
 ---
 
@@ -267,6 +326,13 @@ without reading code. Can be replaced with React in v4 if desired.
 
 ## Current Status
 
-**Active version:** v1 — not started  
-**Next action:** Initialize repo structure, create venv, pin initial
-dependencies, write first README draft, make first commit.
+**Active version:** v1 — in progress
+**Completed:**
+- Project architecture designed
+- CLAUDE.md written and committed
+- ingest.py v1 built with NewsAPI (deprecated)
+- ingest.py v2 rewritten with GDELT via BigQuery (current)
+
+**Next action:** Set up Google Cloud service account, enable BigQuery API,
+set GOOGLE_APPLICATION_CREDENTIALS in .env, run first ingest to confirm
+GDELT data is pulling correctly for a test ticker (AAPL, last 3 years).

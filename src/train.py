@@ -47,7 +47,7 @@ MODELS_DIR    = Path("models")
 # learning directional signals. 'date' and 'ticker' are identifiers, not features.
 FEATURE_COLS = [
     "price_change",
-    "ma5", "ma10", "ma20",
+    "price_to_ma5", "price_to_ma10", "price_to_ma20",
     "price_above_ma5",
     "rsi14",
     "volume_change",
